@@ -57,10 +57,19 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  requeued:
+    description: >-
+      'true' if GitHub accepted a requeue request in this invocation, 'false'
+      otherwise. 'true' means the request was accepted, not that the re-run has
+      finished or passed.
+    value: ${{ steps.requeue.outputs.requeued }}
+
 runs:
   using: composite
   steps:
     - name: Requeue runner acquisition timeouts
+      id: requeue
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
@@ -72,4 +81,9 @@ runs:
         MAX_ATTEMPTS: ${{ inputs.max-attempts }}
         BACKOFF_SECONDS: ${{ inputs.backoff-seconds }}
         LABEL_PATTERN: ${{ inputs.label-pattern }}
-      run: bash "${{ github.action_path }}/scripts/requeue.sh"
+        WATCHER_RUN_ID: ${{ github.run_id }}
+        WATCHER_WORKFLOW_REF: ${{ github.workflow_ref }}
+        TRIGGER_WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+        TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "${ACTION_PATH}/scripts/requeue.sh"

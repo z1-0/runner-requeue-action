@@ -193,6 +193,8 @@ export MAX_ATTEMPTS="4"
 export BACKOFF_SECONDS="5"
 export LABEL_PATTERN=""
 export SLEEP_CMD="${MOCK_BIN}/mock-sleep"
+export GITHUB_OUTPUT=""
+export MOCK_GH_DATA_DIR="${MOCK_DATA}"
 export GH_TOKEN="dummy-token"
 
 make_job() {
@@ -250,6 +252,9 @@ reset_case() {
   export BACKOFF_SECONDS="5"
   export LABEL_PATTERN=""
   export SLEEP_CMD="${MOCK_BIN}/mock-sleep"
+  export GITHUB_OUTPUT="${case_dir}/github_output"
+  : >"${GITHUB_OUTPUT}"
+  unset WATCHER_RUN_ID WATCHER_WORKFLOW_REF TRIGGER_WORKFLOW_PATH TRIGGER_CONCLUSION
   unset MOCK_GH_NEW_RUN_ON_SLEEP
   printf '1001\n' >"${MOCK_GH_DATA_DIR}/workflow_latest"
   : >"${MOCK_GH_DATA_DIR}/calls.log"
@@ -295,6 +300,11 @@ assert_branch_encoded_in_calls() {
   grep -Fq "branch=${encoded}&per_page=1" "${MOCK_GH_DATA_DIR}/calls.log" || fail "expected URL-encoded branch=${encoded} in gh api calls"
 }
 
+assert_output() {
+  local expected="$1"
+  grep -Fqx -- "requeued=${expected}" "${GITHUB_OUTPUT}" || fail "expected GITHUB_OUTPUT to contain requeued=${expected}, got: $(cat "${GITHUB_OUTPUT}")"
+}
+
 run_case() {
   local name="$1" fn="$2"
   printf 'TEST: %s\n' "${name}"
@@ -326,6 +336,7 @@ case_01_macos_timeout_requeues() {
   assert_log_contains "AUDIT: requeueing workflow run 1001"
   assert_log_contains "attempt 1 -> 2"
   assert_log_contains "macOS build (id=101, conclusion=cancelled): ${TIMEOUT_MSG}"
+  assert_output true
   assert_branch_encoded_in_calls "feature%2Ftest-branch"
   [[ "$(cat "${MOCK_GH_DATA_DIR}/sleep_calls.log")" == "5" ]] || fail "sleep must be called once with 5"
 }
@@ -336,7 +347,59 @@ case_02_concurrency_cancel_skips() {
   write_annotations 201 "$(ann_message "${CONCURRENCY_MSG}")"
   bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
   assert_rerun 0
+  assert_output false
   assert_log_contains "Skipping requeue conservatively"
+}
+
+case_14_trigger_conclusion_filter_skips_without_api_calls() {
+  reset_case 14
+  write_jobs 1001 1 "$(make_job 1401 "macOS build" "cancelled" "macos-latest" 0)"
+  write_annotations 1401 "$(ann_message "${TIMEOUT_MSG}")"
+
+  for conclusion in success neutral skipped; do
+    export TRIGGER_CONCLUSION="${conclusion}"
+    bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+    assert_rerun 0
+    assert_output false
+    assert_log_contains "Triggering run conclusion is '${conclusion}'"
+  done
+  [[ ! -s "${MOCK_GH_DATA_DIR}/calls.log" ]] || fail "non-failure conclusions must not call gh api"
+
+  export TRIGGER_CONCLUSION="cancelled"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 1
+  assert_output true
+}
+
+case_15_self_exclusion_blocks_watcher_run_and_workflow() {
+  reset_case 15
+  write_jobs 1001 1 "$(make_job 1501 "macOS build" "cancelled" "macos-latest" 0)"
+  write_annotations 1501 "$(ann_message "${TIMEOUT_MSG}")"
+  export BACKOFF_SECONDS="0"
+
+  export WATCHER_RUN_ID="1001"
+  export WATCHER_WORKFLOW_REF="example-org/example-repo/.github/workflows/watcher.yml@refs/heads/main"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 0
+  assert_output false
+  assert_log_contains "is this watcher run itself"
+  [[ ! -s "${MOCK_GH_DATA_DIR}/calls.log" ]] || fail "self run-id must not call gh api"
+
+  # Numeric workflow_id differs from filename; path comparison must still catch it.
+  export WATCHER_RUN_ID="9999"
+  export WORKFLOW_ID="987654"
+  export TRIGGER_WORKFLOW_PATH=".github/workflows/watcher.yml"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 0
+  assert_output false
+  assert_log_contains "Triggering workflow is this watcher workflow"
+  [[ ! -s "${MOCK_GH_DATA_DIR}/calls.log" ]] || fail "self workflow path must not call gh api"
+
+  # A different workflow's failed run must still be processed normally.
+  export TRIGGER_WORKFLOW_PATH=".github/workflows/build.yml"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 1
+  assert_output true
 }
 
 case_03_real_build_failure_skips() {
@@ -475,6 +538,7 @@ case_10_rerun_cli_failure_propagates() {
   [[ "${rc}" == "1" ]] || fail "expected requeue.sh exit code 1 when gh run rerun fails, got ${rc}"
   assert_log_contains "Not retrying or masking this failure"
   [[ ! -s "${MOCK_GH_DATA_DIR}/sleep_calls.log" ]] || fail "backoff=0 must not sleep"
+  assert_output false
 }
 
 case_11_input_validation() {
@@ -540,6 +604,8 @@ run_case "10. gh run rerun --failed failure propagates non-zero exit code (no si
 run_case "11. input validation rejects invalid integers, negative backoff, invalid regex" case_11_input_validation
 run_case "12. human/manual cancel (empty annotations) mixed with timeout blocks requeue" case_12_human_cancel_with_steps_empty_and_other_cancel_labels
 run_case "13. real failure on page 2 (>100 jobs) is found and blocks requeue" case_13_pagination_job_in_second_page_mismatched_blocks
+run_case "14. non-failure/cancelled trigger conclusion is filtered out without API calls" case_14_trigger_conclusion_filter_skips_without_api_calls
+run_case "15. self-exclusion skips watcher's own run and workflow by run_id and path" case_15_self_exclusion_blocks_watcher_run_and_workflow
 
 printf '\nSummary: %d passed, %d failed (total %d)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "$(( PASS_COUNT + FAIL_COUNT ))"
 if (( FAIL_COUNT > 0 )); then

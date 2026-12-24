@@ -40,31 +40,33 @@ containing `"not acquired by Runner"`.
 
 ```mermaid
 flowchart TD
-    A["workflow_run completed event"] --> B{"run-attempt >= max-attempts<br/>or max-attempts <= 1?"}
-    B -- Yes --> Z["Exit 0: no requeue"]
+    A["workflow_run completed event<br/>or explicit run-id"] --> F{"Built-in filter:<br/>conclusion is failure/cancelled<br/>and not this watcher run/workflow?"}
+    F -- No --> Z["Exit 0: no requeue (requeued=false)"]
+    F -- Yes --> B{"run-attempt >= max-attempts<br/>or max-attempts <= 1?"}
+    B -- Yes --> Z
     B -- No --> C["Fetch jobs for attempt via gh api<br/>--paginate --slurp (all pages merged)"]
     C --> D{"Any failure/cancelled jobs?"}
     D -- No --> Z
     D -- Yes --> E{"label-pattern set?"}
-    E -- Yes --> F{"Non-target bad job<br/>has steps > 0?"}
-    F -- Yes --> Z
-    F -- No --> G{"Any target bad jobs?"}
-    E -- No --> G
-    G -- No --> Z
-    G -- Yes --> H["Fetch check-run annotations<br/>for each target bad job"]
-    H --> I{"EVERY target bad job has<br/>'not acquired by Runner'?"}
-    I -- No --> Z
-    I -- Yes --> J{"Latest run of workflow-id<br/>on head-branch == run-id?"}
+    E -- Yes --> G{"Non-target bad job<br/>has steps > 0?"}
+    G -- Yes --> Z
+    G -- No --> H{"Any target bad jobs?"}
+    E -- No --> H
+    H -- No --> Z
+    H -- Yes --> I["Fetch check-run annotations<br/>for each target bad job"]
+    I --> J{"EVERY target bad job has<br/>'not acquired by Runner'?"}
     J -- No --> Z
-    J -- Yes --> K{"backoff-seconds > 0?"}
-    K -- Yes --> L["sleep backoff-seconds<br/>(via do_sleep)"]
-    L --> M{"Re-check latest run guard<br/>after sleep"}
-    M -- Changed --> Z
-    M -- Unchanged --> N
-    K -- No --> N["gh run rerun <run-id> --failed<br/>print audit log"]
-    N --> O{"rerun exit code == 0?"}
-    O -- No --> P["Print ::error and exit non-zero"]
-    O -- Yes --> Q["Done"]
+    J -- Yes --> K{"Latest run of workflow-id<br/>on head-branch == run-id?"}
+    K -- No --> Z
+    K -- Yes --> L{"backoff-seconds > 0?"}
+    L -- Yes --> M["sleep backoff-seconds<br/>(via do_sleep)"]
+    M --> N{"Re-check latest run guard<br/>after sleep"}
+    N -- Changed --> Z
+    N -- Unchanged --> O
+    L -- No --> O["gh run rerun <run-id> --failed<br/>print audit log"]
+    O --> P{"rerun exit code == 0?"}
+    P -- No --> Q["Print ::error and exit non-zero<br/>(requeued=false)"]
+    P -- Yes --> R["requeued=true"]
 ```
 
 The guard against superseded runs matters when the target workflow uses
@@ -82,23 +84,52 @@ Create a separate workflow in the **default branch** (for example
 name: Requeue runner timeouts
 on:
   workflow_run:
-    workflows: ["Build"]
+    workflows: ['*']
     types: [completed]
-permissions:
-  actions: write
-  checks: read
+
 jobs:
   requeue:
-    if: ${{ github.event.workflow_run.conclusion != 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      checks: read
     steps:
       - uses: zion/runner-timeout-requeue@v1
-        with: { label-pattern: "macos" }
+        with:
+          label-pattern: macos
 ```
 
-Replace `zion/runner-timeout-requeue@v1` with the published repository and tag, and
-`"Build"` with your workflow's `name:` (the exact `name:` of the workflow to watch).
-Drop `label-pattern` to watch all runner labels.
+Replace `zion/runner-timeout-requeue@v1` with the published repository and tag.
+That is the whole required setup:
+
+- `workflows: ['*']` uses a glob (supported by `workflow_run`) so every workflow in
+  the repository — including ones added later — triggers the watcher. No list of
+  workflow names to maintain.
+- Drop `label-pattern` to watch all runner labels, or keep `macos` to target macOS
+  pools.
+- The action **already filters built-in**, so you do not need a job-level `if:` or
+  self-exclusion in `workflows:`:
+  - It exits `0` without calling the GitHub API when the triggering run's conclusion
+    is anything other than `failure` or `cancelled`.
+  - It exits `0` without calling the GitHub API when the triggering run or workflow
+    is the watcher itself (matched by run ID and `.github/workflows/...` file path,
+    so it also works when `workflow-id` is numeric).
+- Optional tightening if you want a cleaner Actions history:
+  - Add `'!Requeue runner timeouts'` after `'*'` under `workflows:` (matching the
+    workflow's own `name:`) to stop GitHub from triggering extra watcher runs each
+    time the watcher itself finishes. The built-in self-check still prevents any
+    loop even if you omit this.
+  - Add `if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}`
+    on the job to skip starting a runner on successful target runs. Without this
+    `if:`, successful target runs start a runner that exits within a few seconds
+    (billed as 1 minute on private repositories, free on public repositories) and
+    appear as green runs instead of grey Skipped entries. Record count is the same
+    either way, because `workflow_run` cannot filter by conclusion at trigger time.
+  - Use `workflows: ["Build"]` instead of `['*']` if you only want specific named
+    workflows to trigger the watcher at all.
+- `permissions` is placed on the **job** level (least privilege: composite actions
+  cannot declare `permissions` themselves). `contents: read` is not requested
+  because the action never checks out code.
 
 ### Permissions: what is actually required
 
@@ -111,9 +142,10 @@ We checked the GitHub REST API documentation for each endpoint used:
 | `GET /repos/{owner}/{repo}/check-runs/{check_run_id}/annotations` | `Checks` **read** (`checks: read`) — public repositories are also readable unauthenticated, but private/internal repos require `checks: read`. **`actions: write` alone is NOT enough.** |
 | `POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs` (via `gh run rerun --failed`) | `Actions` **write** (`actions: write`) |
 
-If you omit the `permissions:` block in the caller workflow, the repository's default
+If you omit `permissions:` in the caller workflow, the repository's default
 `GITHUB_TOKEN` permissions apply (often read-only `contents: read`), and re-runs will
-fail with HTTP 403. Explicitly set `permissions: actions: write, checks: read`.
+fail with HTTP 403. Set `permissions: { actions: write, checks: read }` on the job
+running this action (`action.yml` itself cannot declare `permissions`).
 
 ### Important behavior notes
 
@@ -125,6 +157,13 @@ fail with HTTP 403. Explicitly set `permissions: actions: write, checks: read`.
   evaluates in `action.yml`. Outside `workflow_run` triggers those context fields are
   empty, so pass `run-id` (and `workflow-id` if you want the supersession guard)
   explicitly. `run-attempt` falls back to `1` when empty.
+- **Built-in trigger filters**: in single-run mode the action skips (exit `0`,
+  `requeued=false`, zero API calls) when `github.event.workflow_run.conclusion` is
+  non-empty and not `failure`/`cancelled`, when `run-id` equals the current
+  `github.run_id`, or when the triggering workflow path matches the watcher's own
+  workflow file from `github.workflow_ref`. Explicit `run-id` runs outside
+  `workflow_run` (where `TRIGGER_CONCLUSION` and `TRIGGER_WORKFLOW_PATH` are empty)
+  are unaffected.
 - **Retry budget**: `max-attempts` is the **total** attempt count including the
   original run. The default `4` means attempt 1 may trigger attempt 2, attempt 2 may
   trigger attempt 3, attempt 3 may trigger attempt 4, and attempt 4 is the last
@@ -151,17 +190,18 @@ fail with HTTP 403. Explicitly set `permissions: actions: write, checks: read`.
     many cascades occur along one workflow chain. Treat this action as a best-effort
     resilience layer: it reliably handles one requeue per invocation and enforces
     `max-attempts` strictly whenever it is invoked for a given attempt.
-  - If you want guaranteed multi-attempt recovery even when GitHub suppresses a
-    chained `workflow_run` event, add a periodic `schedule` trigger that finds timed-out
-    runs and invokes this action with explicit `run-id` and `run-attempt` values.
+  - If you want guaranteed multi-attempt recovery beyond what chained
+    `workflow_run` events deliver, pass explicit `run-id` and `run-attempt` values
+    from a separate scheduled workflow (the action itself only inspects one run
+    per invocation).
 - **`concurrency` interaction**:
   - Target workflow with `cancel-in-progress: true`: new commits cancel older
     in-progress runs. Those cancellations carry the higher-priority annotation, so
     they are ignored. The branch-latest-run guard additionally prevents re-running
     an older commit.
-  - Watching workflow itself: consider adding `concurrency` on the watcher keyed by
-    `${{ github.event.workflow_run.id }}` with `cancel-in-progress: false` if you
-    combine it with a scheduled sweep, to avoid two watcher runs racing on the same run.
+  - Watching workflow itself: the action never re-runs its own workflow or its own
+    run (built-in self-exclusion). If two watched runs on the same branch time out
+    close together, the latest-run guard already prevents requeuing the older one.
 - **Fork pull requests**: `workflow_run` executes on the base repository's default
   branch with the base repository's `GITHUB_TOKEN` (it can read jobs/check-runs and
   re-run failed jobs for `pull_request` runs from forks). The action never checks out
@@ -182,6 +222,15 @@ fail with HTTP 403. Explicitly set `permissions: actions: write, checks: read`.
 | `max-attempts` | `'4'` | Total attempt cap (original + automatic requeues). Default `4` = max 3 automatic requeues. Integer `<= 1` disables. Must be an integer. |
 | `backoff-seconds` | `'120'` | Non-negative integer seconds to sleep before requeueing (and after the first guard check). `0` skips sleeping. A second guard check always runs after sleeping. |
 | `label-pattern` | `''` | Optional case-sensitive regex matched against job `labels` (for example `macos` or `^macos-`). Empty matches all failed/cancelled jobs. |
+
+## Outputs
+
+| Output | Description |
+|---|---|
+| `requeued` | `'true'` if GitHub accepted a requeue request during this invocation, `'false'` on skip paths and errors. Does **not** mean the re-run finished or passed. |
+
+Use it in a later step via `steps.<id>.outputs.requeued` (give the action step an
+`id: rq`, then `if: steps.rq.outputs.requeued == 'true'`).
 
 ## `label-pattern` and the conservative policy
 
@@ -219,12 +268,14 @@ On a confirmed requeue, the script prints an `AUDIT:` block listing:
 - the run URL, previous attempt and next attempt (`attempt 1 -> 2`, "automatic requeue 1 of 3");
 - each job name, job ID, conclusion and the exact matching annotation message.
 
-All skip paths exit `0` with a clear reason on stdout. Configuration errors
+All skip paths exit `0` with a clear reason on stdout and write `requeued=false`.
+Configuration errors
 (non-integer `max-attempts`/`run-attempt`, negative `backoff-seconds`, invalid regex,
 bad `run-id`) exit `2` without calling `gh`. API errors while reading jobs or
 annotations exit `1` with a `::error::` message (never treated as "skip requeue",
 because an unreadable annotation could hide a real failure). Re-run API failures
-exit with the non-zero code from `gh run rerun`.
+exit with the non-zero code from `gh run rerun`. An `EXIT` trap writes `requeued`
+to `$GITHUB_OUTPUT` on every exit path.
 
 ## Running tests locally
 
@@ -240,23 +291,25 @@ shellcheck scripts/requeue.sh tests/test_requeue.sh
 bash tests/test_requeue.sh
 ```
 
-The suite covers 15 scenarios, including:
+The suite covers 17 scenarios, including:
 
-1. macOS hosted runner acquisition timeout triggers re-run + URL-encoded branch guard;
-2. `concurrency` higher-priority cancellation (same `steps: []` shape, different annotation) is skipped;
+1. macOS hosted runner acquisition timeout triggers re-run + URL-encoded branch guard + `requeued=true`;
+2. `concurrency` higher-priority cancellation (same `steps: []` shape, different annotation) is skipped (`requeued=false`);
 3. real compile failure with steps run and no acquisition annotation is skipped;
 4. macOS timeout mixed with a real Linux failure (with `label-pattern=macos`) is skipped;
 5. `label-pattern=macos` ignores non-target Linux timeouts (`steps: []`) and requeues macOS;
 6. `label-pattern=macos` still refuses requeue if another macOS job failed for a non-timeout reason;
-7. attempt cap (`run-attempt >= max-attempts` and `max-attempts <= 1`);
+7. attempt cap (`run-attempt >= max-attempts` and `max-attempts <= 1`, `requeued=false`);
 8. superseded by a newer run before backoff;
 9. new push arriving **during** backoff (post-backoff guard blocks re-run);
 10. pagination with 205 jobs across multiple pages;
 11. clean success (no failed/cancelled jobs) does nothing;
-12. `gh run rerun` non-zero exit code propagates with an error message;
+12. `gh run rerun` non-zero exit code propagates with an error message and `requeued=false`;
 13. invalid input values rejected with exit code `2`;
 14. manual cancellation (`steps: []`, zero annotations) mixed with a timeout blocks re-run;
-15. a real failure hidden on page 2 of a >100-job run is still found and blocks re-run.
+15. a real failure hidden on page 2 of a >100-job run is still found and blocks re-run;
+16. non-failure/cancelled trigger conclusions skip without any API calls;
+17. self-exclusion skips the watcher's own run ID and workflow file path while still processing other workflows.
 
 ## Project layout
 

@@ -22,10 +22,30 @@ MAX_ATTEMPTS="${MAX_ATTEMPTS:-}"
 BACKOFF_SECONDS="${BACKOFF_SECONDS:-}"
 LABEL_PATTERN="${LABEL_PATTERN:-}"
 SLEEP_CMD="${SLEEP_CMD:-sleep}"
+WATCHER_RUN_ID="${WATCHER_RUN_ID:-}"
+WATCHER_WORKFLOW_REF="${WATCHER_WORKFLOW_REF:-}"
+TRIGGER_WORKFLOW_PATH="${TRIGGER_WORKFLOW_PATH:-}"
+TRIGGER_CONCLUSION="${TRIGGER_CONCLUSION:-}"
 
 : "${RUN_ATTEMPT:=1}"
 : "${MAX_ATTEMPTS:=4}"
 : "${BACKOFF_SECONDS:=120}"
+
+REQUEUED="false"
+TMP_FILES=()
+
+# shellcheck disable=SC2329 # Invoked indirectly via EXIT trap.
+cleanup() {
+  local rc=$?
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'requeued=%s\n' "${REQUEUED}" >>"${GITHUB_OUTPUT}" || true
+  fi
+  if (( ${#TMP_FILES[@]} > 0 )); then
+    rm -f "${TMP_FILES[@]}"
+  fi
+  return "${rc}"
+}
+trap cleanup EXIT
 
 do_sleep() {
   if [[ -n "${SLEEP_CMD}" ]]; then
@@ -44,6 +64,7 @@ if [[ ! "${RUN_ATTEMPT}" =~ ^[0-9]+$ ]] || (( 10#${RUN_ATTEMPT} < 1 )); then
   err "run-attempt must be a positive integer (got '${RUN_ATTEMPT}')."
   exit 2
 fi
+
 [[ "${MAX_ATTEMPTS}" =~ ^-?[0-9]+$ ]] || { err "max-attempts must be an integer (got '${MAX_ATTEMPTS}')."; exit 2; }
 [[ "${BACKOFF_SECONDS}" =~ ^[0-9]+$ ]] || { err "backoff-seconds must be a non-negative integer (got '${BACKOFF_SECONDS}')."; exit 2; }
 
@@ -58,6 +79,30 @@ fi
 if ! jq -n --arg pat "${LABEL_PATTERN}" '"" | test($pat)' >/dev/null 2>&1; then
   err "label-pattern is not a valid regular expression: '${LABEL_PATTERN}'"
   exit 2
+fi
+
+# Built-in filters so callers on workflow_run need no job-level if: or self-exclusion.
+if [[ -n "${TRIGGER_CONCLUSION}" && "${TRIGGER_CONCLUSION}" != "failure" && "${TRIGGER_CONCLUSION}" != "cancelled" ]]; then
+  log "Triggering run conclusion is '${TRIGGER_CONCLUSION}'; nothing to requeue."
+  exit 0
+fi
+if [[ -n "${WATCHER_RUN_ID}" && "${RUN_ID}" == "${WATCHER_RUN_ID}" ]]; then
+  log "Run ${RUN_ID} is this watcher run itself; skipping self-requeue."
+  exit 0
+fi
+watcher_wf_file=""
+if [[ -n "${WATCHER_WORKFLOW_REF}" && "${WATCHER_WORKFLOW_REF}" == */.github/workflows/* ]]; then
+  watcher_wf_file=".github/workflows/${WATCHER_WORKFLOW_REF#*/.github/workflows/}"
+  watcher_wf_file="${watcher_wf_file%%@*}"
+fi
+trigger_wf_file=""
+if [[ -n "${TRIGGER_WORKFLOW_PATH}" && "${TRIGGER_WORKFLOW_PATH}" == *".github/workflows/"* ]]; then
+  trigger_wf_file=".github/workflows/${TRIGGER_WORKFLOW_PATH#*.github/workflows/}"
+  trigger_wf_file="${trigger_wf_file%%@*}"
+fi
+if [[ -n "${watcher_wf_file}" && ( "${trigger_wf_file}" == "${watcher_wf_file}" || "${WORKFLOW_ID}" == "${watcher_wf_file}" || "${WORKFLOW_ID}" == "*/${watcher_wf_file}" ) ]]; then
+  log "Triggering workflow is this watcher workflow (${watcher_wf_file}); skipping self-requeue."
+  exit 0
 fi
 
 if (( max_attempts_num <= 1 )); then
@@ -120,7 +165,7 @@ fi
 
 qualifying_file="$(mktemp)"
 blocking_file="$(mktemp)"
-trap 'rm -f "${qualifying_file}" "${blocking_file}"' EXIT
+TMP_FILES+=("${qualifying_file}" "${blocking_file}")
 
 while IFS= read -r job; do
   job_id="$(jq -r '.id' <<<"${job}")"
@@ -220,3 +265,4 @@ if (( rerun_rc != 0 )); then
 fi
 
 log "AUDIT: requeue request accepted by GitHub for run ${RUN_ID} (failed jobs only)."
+REQUEUED="true"
