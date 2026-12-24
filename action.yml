@@ -1,0 +1,75 @@
+name: Runner Timeout Requeue
+description: Re-run failed workflow jobs only when check-run annotations prove GitHub-hosted runner acquisition failure, never masking real test or build failures.
+author: zion
+branding:
+  icon: refresh-cw
+  color: orange
+
+inputs:
+  token:
+    description: >-
+      Token used by gh CLI. Needs 'actions: write' to re-run jobs and 'checks: read'
+      to read check-run annotations ('actions: write' alone is not enough on private
+      repositories).
+    required: false
+    default: ${{ github.token }}
+  run-id:
+    description: >-
+      ID of the workflow run to inspect and potentially re-run.
+    required: false
+    default: ${{ github.event.workflow_run.id }}
+  run-attempt:
+    description: >-
+      Attempt number to inspect. Falls back to 1 when empty (for example outside
+      workflow_run events).
+    required: false
+    default: ${{ github.event.workflow_run.run_attempt }}
+  workflow-id:
+    description: >-
+      Workflow ID used to check that no newer run on head-branch superseded this
+      run. Defaults to the triggering workflow_run's workflow ID; pass explicitly
+      outside workflow_run events. Leave empty to disable the supersession guard.
+    required: false
+    default: ${{ github.event.workflow_run.workflow_id }}
+  head-branch:
+    description: >-
+      Branch of the triggering run, used to query its latest workflow run. If empty,
+      the branch filter is omitted.
+    required: false
+    default: ${{ github.event.workflow_run.head_branch }}
+  max-attempts:
+    description: >-
+      Maximum total attempt count including the original run. Default 4 allows up
+      to 3 automatic requeues. Integer values <= 1 disable requeuing.
+    required: false
+    default: '4'
+  backoff-seconds:
+    description: >-
+      Seconds to wait before requeuing after all checks pass, followed by a second
+      latest-run guard check. Must be >= 0; 0 skips sleeping.
+    required: false
+    default: '120'
+  label-pattern:
+    description: >-
+      Optional case-sensitive regular expression matched against job runner labels
+      (for example 'macos'). Empty means all failed/cancelled jobs are targets.
+      Non-target bad jobs block requeue if they executed any steps.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Requeue runner acquisition timeouts
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ inputs.run-id }}
+        RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        WORKFLOW_ID: ${{ inputs.workflow-id }}
+        HEAD_BRANCH: ${{ inputs.head-branch }}
+        MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+        BACKOFF_SECONDS: ${{ inputs.backoff-seconds }}
+        LABEL_PATTERN: ${{ inputs.label-pattern }}
+      run: bash "${{ github.action_path }}/scripts/requeue.sh"

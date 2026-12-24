@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate YAML syntax with Python
+        run: |
+          python3 -c 'import yaml, pathlib; files = list(pathlib.Path(".github/workflows").glob("*.yml")) + [pathlib.Path("action.yml")]; [yaml.safe_load(p.read_text()) for p in files]; print("YAML OK:", len(files), "files")'
+
+      - name: Run actionlint
+        uses: rhysd/actionlint@v1.7.12
+        with:
+          args: -color
+
+      - name: Run shellcheck
+        run: shellcheck scripts/requeue.sh tests/test_requeue.sh
+
+      - name: Run offline test suite
+        run: bash tests/test_requeue.sh
+
+  metadata-smoke:
+    name: Action metadata smoke check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run local composite action with harmless inputs
+        uses: ./
+        with:
+          run-id: "1"
+          run-attempt: "1"
+          workflow-id: ""
+          max-attempts: "1"
+          backoff-seconds: "0"
