@@ -1,5 +1,5 @@
 name: Runner Requeue
-description: Re-run failed workflow jobs only when check-run annotations prove GitHub-hosted runner acquisition failure, never masking real test or build failures.
+description: Re-run GitHub Actions jobs only when annotations prove GitHub never assigned a runner.
 author: zion
 branding:
   icon: refresh-cw
