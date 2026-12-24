@@ -1,4 +1,4 @@
-name: Runner Timeout Requeue
+name: Runner Requeue
 description: Re-run failed workflow jobs only when check-run annotations prove GitHub-hosted runner acquisition failure, never masking real test or build failures.
 author: zion
 branding:
