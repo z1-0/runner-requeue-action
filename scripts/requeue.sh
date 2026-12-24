@@ -26,6 +26,7 @@ WATCHER_RUN_ID="${WATCHER_RUN_ID:-}"
 WATCHER_WORKFLOW_REF="${WATCHER_WORKFLOW_REF:-}"
 TRIGGER_WORKFLOW_PATH="${TRIGGER_WORKFLOW_PATH:-}"
 TRIGGER_CONCLUSION="${TRIGGER_CONCLUSION:-}"
+TRIGGER_EVENT="${TRIGGER_EVENT:-}"
 
 : "${RUN_ATTEMPT:=1}"
 : "${MAX_ATTEMPTS:=4}"
@@ -203,8 +204,24 @@ if (( blocking_count > 0 )); then
   exit 0
 fi
 
-check_latest_run() {
+check_guards() {
   local stage="$1"
+
+  local run_info current_status current_attempt
+  if ! run_info="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}")"; then
+    err "Failed to query workflow run ${RUN_ID} (guard stage: ${stage})."
+    exit 1
+  fi
+  read -r current_status current_attempt < <(jq -r '[(.status // ""), ((.run_attempt // 0) | tostring)] | @tsv' <<<"${run_info}")
+  if [[ "${current_status}" != "completed" ]]; then
+    log "[guard:${stage}] Run ${RUN_ID} status is '${current_status}', not completed (a re-run may already be in progress). Skipping requeue."
+    exit 0
+  fi
+  if [[ "${current_attempt}" != "${run_attempt_num}" ]]; then
+    log "[guard:${stage}] Run ${RUN_ID} is now at attempt ${current_attempt}, not ${RUN_ATTEMPT} (already re-run). Skipping requeue."
+    exit 0
+  fi
+
   if [[ -z "${WORKFLOW_ID}" ]]; then
     if [[ "${stage}" == "pre-backoff" ]]; then
       log "workflow-id is empty; skipping latest-run supersession guard."
@@ -220,6 +237,9 @@ check_latest_run() {
     endpoint="repos/${REPO}/actions/workflows/${wf_q}/runs?branch=${branch_q}&per_page=1"
   else
     endpoint="repos/${REPO}/actions/workflows/${wf_q}/runs?per_page=1"
+  fi
+  if [[ -n "${TRIGGER_EVENT}" ]]; then
+    endpoint="${endpoint}&event=$(jq -rn --arg v "${TRIGGER_EVENT}" '$v | @uri')"
   fi
 
   if ! runs_response="$(gh api "${endpoint}")"; then
@@ -241,12 +261,12 @@ check_latest_run() {
   log "[guard:${stage}] Run ${RUN_ID} is still the latest run of workflow ${WORKFLOW_ID} on branch '${HEAD_BRANCH}'."
 }
 
-check_latest_run "pre-backoff"
+check_guards "pre-backoff"
 
 if (( backoff_seconds_num > 0 )); then
   log "Waiting ${BACKOFF_SECONDS}s backoff before requeuing run ${RUN_ID}..."
   do_sleep "${backoff_seconds_num}"
-  check_latest_run "post-backoff"
+  check_guards "post-backoff"
 fi
 
 next_attempt=$(( run_attempt_num + 1 ))

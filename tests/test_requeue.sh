@@ -140,7 +140,19 @@ if [[ "${path_no_query}" =~ ^[^/]+/[^/]+/check-runs/([0-9]+)/annotations$ ]]; th
   exit 0
 fi
 
-# 3) Workflow runs filtered by branch for latest-run guard
+# 3) Single workflow run status and attempt for guard
+if [[ "${path_no_query}" =~ ^[^/]+/[^/]+/actions/runs/([0-9]+)$ ]]; then
+  run_id="${BASH_REMATCH[1]}"
+  state_file="${DATA}/run_state_${run_id}"
+  if [[ -f "${state_file}" ]]; then
+    cat "${state_file}"
+  else
+    jq -cn '{status: "completed", run_attempt: 1}'
+  fi
+  exit 0
+fi
+
+# 4) Workflow runs filtered by branch for latest-run guard
 if [[ "${path_no_query}" =~ ^[^/]+/[^/]+/actions/workflows/([^/]+)/runs$ ]]; then
   branch_q=""
   [[ "${query_string}" =~ (^|&)branch=([^&]*) ]] && branch_q="${BASH_REMATCH[2]}"
@@ -254,7 +266,7 @@ reset_case() {
   export SLEEP_CMD="${MOCK_BIN}/mock-sleep"
   export GITHUB_OUTPUT="${case_dir}/github_output"
   : >"${GITHUB_OUTPUT}"
-  unset WATCHER_RUN_ID WATCHER_WORKFLOW_REF TRIGGER_WORKFLOW_PATH TRIGGER_CONCLUSION
+  unset WATCHER_RUN_ID WATCHER_WORKFLOW_REF TRIGGER_WORKFLOW_PATH TRIGGER_CONCLUSION TRIGGER_EVENT
   unset MOCK_GH_NEW_RUN_ON_SLEEP
   printf '1001\n' >"${MOCK_GH_DATA_DIR}/workflow_latest"
   : >"${MOCK_GH_DATA_DIR}/calls.log"
@@ -295,9 +307,13 @@ assert_log_not_contains() {
   fi
 }
 
+assert_calls_contain() {
+  local needle="$1"
+  grep -Fq -- "${needle}" "${MOCK_GH_DATA_DIR}/calls.log" || fail "expected '${needle}' in gh api calls"
+}
+
 assert_branch_encoded_in_calls() {
-  local encoded="$1"
-  grep -Fq "branch=${encoded}&per_page=1" "${MOCK_GH_DATA_DIR}/calls.log" || fail "expected URL-encoded branch=${encoded} in gh api calls"
+  assert_calls_contain "branch=$1&per_page=1"
 }
 
 assert_output() {
@@ -589,6 +605,50 @@ case_13_pagination_job_in_second_page_mismatched_blocks() {
   assert_log_contains "compile on page2"
 }
 
+case_16_attempt_advanced_pre_backoff_skips() {
+  reset_case 16
+  write_jobs 1001 1 "$(make_job 1601 "macOS build" "cancelled" "macos-latest" 0)"
+  write_annotations 1601 "$(ann_message "${TIMEOUT_MSG}")"
+  printf '{"status":"completed","run_attempt":2}\n' >"${MOCK_GH_DATA_DIR}/run_state_1001"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 0
+  assert_output false
+  assert_log_contains "now at attempt 2, not 1"
+  [[ ! -f "${MOCK_GH_DATA_DIR}/sleep_calls.log" ]] || fail "attempt already advanced: must not sleep"
+}
+
+case_17_rerun_starts_during_backoff_skips() {
+  reset_case 17
+  write_jobs 1001 1 "$(make_job 1701 "macOS build" "cancelled" "macos-latest" 0)"
+  write_annotations 1701 "$(ann_message "${TIMEOUT_MSG}")"
+  cat >"${MOCK_GH_DATA_DIR}/sleep-start-rerun" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >>"${MOCK_GH_DATA_DIR}/sleep_calls.log"
+printf '{"status":"in_progress","run_attempt":2}\n' >"${MOCK_GH_DATA_DIR}/run_state_${RUN_ID}"
+EOF
+  chmod +x "${MOCK_GH_DATA_DIR}/sleep-start-rerun"
+  export SLEEP_CMD="${MOCK_GH_DATA_DIR}/sleep-start-rerun"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 0
+  assert_output false
+  assert_log_contains "[guard:post-backoff]"
+  assert_log_contains "status is 'in_progress', not completed"
+  [[ "$(cat "${MOCK_GH_DATA_DIR}/sleep_calls.log")" == "5" ]] || fail "sleep must have run once"
+}
+
+case_18_trigger_event_scopes_latest_run_query() {
+  reset_case 18
+  write_jobs 1001 1 "$(make_job 1801 "macOS build" "cancelled" "macos-latest" 0)"
+  write_annotations 1801 "$(ann_message "${TIMEOUT_MSG}")"
+  export TRIGGER_EVENT="pull_request"
+  export BACKOFF_SECONDS="0"
+  bash "${SCRIPT}" >"${MOCK_GH_DATA_DIR}/last_output.log" 2>&1
+  assert_rerun 1
+  assert_output true
+  assert_branch_encoded_in_calls "feature%2Ftest-branch"
+  assert_calls_contain "event=pull_request"
+}
+
 run_case "1. macOS runner acquisition timeout triggers re-run with branch URL encoding" case_01_macos_timeout_requeues
 run_case "2. concurrency cancellation (higher priority, no runner timeout annotation) does NOT requeue" case_02_concurrency_cancel_skips
 run_case "3. real build failure (steps ran, no acquisition annotation) does NOT requeue" case_03_real_build_failure_skips
@@ -606,6 +666,9 @@ run_case "12. human/manual cancel (empty annotations) mixed with timeout blocks 
 run_case "13. real failure on page 2 (>100 jobs) is found and blocks requeue" case_13_pagination_job_in_second_page_mismatched_blocks
 run_case "14. non-failure/cancelled trigger conclusion is filtered out without API calls" case_14_trigger_conclusion_filter_skips_without_api_calls
 run_case "15. self-exclusion skips watcher's own run and workflow by run_id and path" case_15_self_exclusion_blocks_watcher_run_and_workflow
+run_case "16. run_attempt advanced before backoff (manual rerun) skips cleanly without sleeping" case_16_attempt_advanced_pre_backoff_skips
+run_case "17. rerun starts during backoff (status in_progress) skips cleanly post-backoff" case_17_rerun_starts_during_backoff_skips
+run_case "18. TRIGGER_EVENT scopes latest-run supersession query by event" case_18_trigger_event_scopes_latest_run_query
 
 printf '\nSummary: %d passed, %d failed (total %d)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "$(( PASS_COUNT + FAIL_COUNT ))"
 if (( FAIL_COUNT > 0 )); then

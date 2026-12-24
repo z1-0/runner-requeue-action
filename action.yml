@@ -28,7 +28,8 @@ inputs:
     description: >-
       Workflow ID used to check that no newer run on head-branch superseded this
       run. Defaults to the triggering workflow_run's workflow ID; pass explicitly
-      outside workflow_run events. Leave empty to disable the supersession guard.
+      outside workflow_run events. Leave empty to disable only the latest-run check
+      (the run status/attempt guard still runs).
     required: false
     default: ${{ github.event.workflow_run.workflow_id }}
   head-branch:
@@ -46,7 +47,7 @@ inputs:
   backoff-seconds:
     description: >-
       Seconds to wait before requeuing after all checks pass, followed by a second
-      latest-run guard check. Must be >= 0; 0 skips sleeping.
+      guard check. Must be >= 0; 0 skips sleeping.
     required: false
     default: '120'
   label-pattern:
@@ -85,5 +86,6 @@ runs:
         WATCHER_WORKFLOW_REF: ${{ github.workflow_ref }}
         TRIGGER_WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
         TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        TRIGGER_EVENT: ${{ github.event.workflow_run.event }}
         ACTION_PATH: ${{ github.action_path }}
       run: bash "${ACTION_PATH}/scripts/requeue.sh"
