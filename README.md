@@ -18,8 +18,11 @@ Add this workflow on the repository's **default branch**, e.g. `.github/workflow
 name: Runner Requeue
 on:
   workflow_run:
-    workflows: ["*"]
+    # Workflow `name:` values, not file paths. Avoid "*": each completion creates a watcher run.
+    workflows: ["CI"]
     types: [completed]
+    # Optional: only watch these branches.
+    # branches: [main]
 
 jobs:
   requeue:
@@ -32,9 +35,10 @@ jobs:
 ```
 
 - **Permissions:** `actions: write` re-runs jobs; `checks: read` reads annotations (`actions: write` alone is not enough on private repos). Put them on the job, not the action step. No checkout needed.
-- **Built-in filters:** skip conclusions other than `failure`/`cancelled` and skip the watcher's own run ID and workflow file path (matched by path even when `workflow-id` is numeric), without calling the GitHub API. No job `if:` needed.
-- **Watcher history (optional):** add `'!Requeue runner timeouts'` after `'*'` in `workflows:` (matching the workflow `name:`) to avoid extra watcher runs each time the watcher itself finishes.
-- **Skip successful runs (optional):** add `if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}` to the job. Without it, successful runs still start a runner for a few seconds (billed as 1 minute on private repos).
+- **Built-in filters:** skip conclusions other than `failure`/`cancelled` and skip the watcher's own run ID and workflow file path (matched by path even when `workflow-id` is numeric), without calling the GitHub API. No job `if:` is needed for correctness.
+- **Fewer watcher runs in the Actions list:** use explicit names in `workflows:` instead of `["*"]`, and add `branches:` if you only care about certain branches. `workflow_run` has no conclusion filter; every matching completion creates a run record even when the job is skipped or exits in milliseconds.
+- **Watcher history (optional):** the action already refuses to requeue its own run or workflow. If you keep `workflows: ["*"]` and also want to exclude the watcher from trigger matching, use `workflows: ["*", "!Runner Requeue"]` (matching the workflow `name:`).
+- **Skip successful runs before runner startup (optional):** add `if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}` to the job. Without it, successful runs still start a runner for a few seconds (billed as 1 minute on private repos). A skipped job still leaves a run record in the Actions list.
 
 > [!IMPORTANT]
 > `workflow_run` only triggers from the **default branch**. Adding this file in a PR does nothing until it is merged into the default branch.
